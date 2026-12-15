@@ -21,6 +21,8 @@ def _sample(field, x, y, outside=0):
 
 def _rim(edges, boxes):
     """Look for edges perpendicular to the outline, distributed over all four arcs."""
+    if len(boxes) > 3000:
+        return np.concatenate([_rim(edges, boxes[i:i+3000]) for i in range(0, len(boxes), 3000)])
     x, y, w, h = boxes.T[:, :, None]
     a = np.arange(40, dtype=np.float32) * (np.pi / 20)
     c, s = np.cos(a), np.sin(a)
@@ -44,24 +46,38 @@ def _sides(gx, x, y, width):
     return np.sqrt(side(-1) * side(1))
 
 
-def _auto(image, edges):
+def _diameters(edges, hint=None):
+    """Pair nearly vertical edges, optionally confined to the requested cup."""
     gx, gy = edges
-    m = min(image.size)
-    # Opposing nearly vertical edges on a scanline propose the rim's diameter.
+    m = min(gx.shape)
+    lo, hi = .10*m, .72*m
     g = abs(gx)
     peaks = (g >= np.roll(g, 1, 1)) & (g > np.roll(g, -1, 1)) & (g > abs(gy)) & (g > .4)
+    if hint is not None:
+        cx, cy, width, _ = hint
+        lo, hi = .7*width, 1.5*width
+        peaks[:, abs(np.arange(g.shape[1])-cx) > width] = False
     pairs = []
     for y in range(1, len(g), 2):
+        if hint is not None and abs(y-cy) > .23*width:
+            continue
         ix = np.flatnonzero(peaks[y])
         if len(ix) > 18:
             ix = np.sort(ix[g[y, ix].argsort()[-18:]])
         left, right = np.triu_indices(len(ix), 1)
         for x1, x2 in zip(ix[left], ix[right]):
-            if .10*m <= x2-x1 <= .72*m:
-                pairs.append(((x1+x2)/2, y, x2-x1))
-    if not pairs:
+            x = (x1+x2)/2
+            if lo <= x2-x1 <= hi and (hint is None or abs(x-cx) <= .23*width):
+                pairs.append((x, y, x2-x1))
+    return np.asarray(pairs, dtype=np.float32)
+
+
+def _auto(image, edges):
+    gx, gy = edges
+    pairs = _diameters(edges)
+    if not len(pairs):
         return None
-    x, y, w = np.asarray(pairs, dtype=np.float32).T[:, :, None, None]
+    x, y, w = pairs.T[:, :, None, None]
     sides = _sides(gx, x, y, w)
     keep = sides > .34
     if not keep.any():
@@ -69,7 +85,7 @@ def _auto(image, edges):
     x, y, w = (r[keep, 0, 0, None] for r in (x, y, w))
     ratios = np.arange(.16, .82, .08, dtype=np.float32)
     boxes = np.stack(np.broadcast_arrays(x, y, w, w*ratios), axis=-1).reshape(-1, 4)
-    rim = np.concatenate([_rim(edges, boxes[i:i+3000]) for i in range(0, len(boxes), 3000)])
+    rim = _rim(edges, boxes)
     # Prefer filled cups. A visible coloured surface is a better cue than clear glass.
     rgb = np.asarray(image, dtype=np.float32)
     chroma = np.ptp(rgb, axis=2)
@@ -103,6 +119,37 @@ def _align(edges, box):
         if score[i] > .22:
             best = boxes[i]
     return best
+
+
+def _snap(edges, box):
+    """Recover an underestimated outer lip even when local fitting finds the liquid."""
+    local = _align(edges, box)
+    pairs = _diameters(edges, box)
+    if not len(pairs):
+        return local
+    cx, cy, width, height = box
+
+    def fit(options, threshold=0):
+        # Prefer the outer edge when several concentric rings have similar support.
+        area = options[:, 2]*options[:, 3] / (width*height)
+        rim = _rim(edges, options)
+        rim[rim < threshold] = 0
+        return rim * area**.12
+
+    x, y, w = pairs.T[:, :, None]
+    h = height * np.arange(.6, 1.66, .06, dtype=np.float32)
+    boxes = np.stack(np.broadcast_arrays(x, y, w, h), axis=-1).reshape(-1, 4)
+    score = fit(boxes) - .10*np.linalg.norm((boxes-box)/width, axis=1)
+    trials = np.array([_align(edges, b) for b in boxes[score.argsort()[-4:]]])
+    # Check the bounds again after refinement and retain the local fit on near ties.
+    x, y, w, h = trials.T
+    near = ((abs(x-cx) <= .25*width) & (abs(y-cy) <= .25*width)
+            & (.65*width <= w) & (w <= 1.55*width)
+            & (.5*height <= h) & (h <= 1.7*height))
+    pool = np.vstack([local, trials[near]])
+    score = fit(pool, threshold=.5)
+    score[0] += .03
+    return pool[score.argmax()]
 
 
 def _subject(image):
@@ -149,5 +196,5 @@ def locate(image, cup=None, top=None):
     if box is None:
         box, source = _subject(thumb), "subject"
     elif edges and box[2] >= 3 and box[3] >= 1:
-        box = _align(edges, box)
+        box = _snap(edges, box)
     return (*map(float, np.asarray(box)*[w/tw, h/th, w/tw, h/th]), source)

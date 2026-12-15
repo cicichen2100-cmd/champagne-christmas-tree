@@ -1,4 +1,4 @@
-"""Interweave two champagne-gold trails over one upright photograph."""
+"""Two moving points trace one champagne-gold spiral over a photograph."""
 from __future__ import annotations
 
 import argparse
@@ -38,13 +38,25 @@ def strand(u, depth, side):
     g = np.maximum(0.,u-.5)
     taper = np.maximum(0.,1-g/3.5)
     angle = math.pi*g
-    radius = .502*taper**.91
-    x = side*radius*np.cos(angle)*np.sin(lead) - .108*np.cos(lead)**2
+    radius = .494*(taper+g*np.exp(-12*g)/3.5)**1.045
+    x = side*radius*np.cos(angle)*np.sin(lead) - .128*np.cos(lead)**2
     z = np.cos(lead)-side*np.sin(angle)
-    y = (-HEIGHT*(1-taper**1.18) + depth*.12*taper - .048*x
-         + depth*(.49*np.cos(lead)+.25*side*np.sin(angle)*taper**.60)
-         - .011*taper*np.sin(2*angle))
+    # Slow the vertical motion across the front. Turn up more sharply at
+    # either edge, so each band curls out of sight around the cone.
+    climb = g + .067*np.sin(2*angle)
+    center_y = np.interp(climb, (0,1,2,3,3.5), (0,-.407,-.713,-.951,-HEIGHT))
+    y = (center_y + (.073-.118*np.exp(-2.75*g))*x
+         + depth*(.56*np.cos(lead)+.236*side*np.sin(angle)*taper**.72))
     return x,y,z
+
+
+def visible_arc(u, z, side):
+    """One lasting stroke. The pen on the far side leaves no ink."""
+    # Only the right-going arc persists at the cup. Swap pens at each turn.
+    front = ease((z+.86)/.79)
+    if side < 0:
+        return front*ease((u-.37)/.19)
+    return front
 
 
 def timeline(t):
@@ -107,26 +119,30 @@ class Tree:
             u = np.linspace(0,4,3200)
             x,y,z = strand(u,depth,side)
             length = S*np.hypot(np.gradient(x),np.gradient(y))
-            front = ease((z+.8)/1.57)
+            front = visible_arc(u,z,side)
             self.lines.append((side,u,x,y,length,front))
 
         # Separate dust clinging to the ribbon from suspended flecks in the cone.
-        n = 20000
+        n = 16000
         u = rng.uniform(0,4,n)
-        x,y,z = strand(u,depth,rng.choice([-1,1],n))
-        width = (.010+.031*(1-z)*.5)*(1-.54*u/4)
+        side = rng.choice([-1,1],n)
+        x,y,z = strand(u,depth,side)
+        near = ease((z+.25)/.65)
+        # Redistribute rear flecks into the tree volume. A thin strip of
+        # particles on the reverse diagonal would look like a second stroke.
+        width = (.024+.059*(1-near))*(1-.58*u/4)
         x += rng.normal(size=n)*width
-        y += rng.normal(size=n)*width*1.18
-        brightness = rng.lognormal(-.50,.91,n)*(.40+.29*(1-z))
-        m = 12500
+        y += rng.normal(size=n)*width*.78
+        brightness = rng.lognormal(-.54,.85,n)*(.24+.52*near)*ease((u-.2)/.63)
+        m = 22500
         f = rng.uniform(.015,.998,m)
         theta = rng.uniform(0,TAU,m)
-        distance = .54*(1-f)**.92*np.sqrt(rng.random(m))
+        distance = .545*(1-f)**.94*rng.random(m)**.28
         x2 = np.sin(theta)*distance
         y2 = -f*HEIGHT + depth*np.cos(theta)*distance*.86
         x = np.r_[x,x2]
         y = np.r_[y,y2]
-        brightness = np.r_[brightness,rng.lognormal(-1.21,1.0,m)]
+        brightness = np.r_[brightness,rng.lognormal(-1.13,.88,m)*(.49+1.04*f)]
         # A few flecks float beyond the edge of the cone.
         m = 1050
         h = rng.uniform(0,1,m)
@@ -138,12 +154,12 @@ class Tree:
         w = rng.uniform(1.1,4.2,len(u))
         self.dust = (u,x,y,brightness,phase,w)
         self.twinkles = []
-        for i in range(34):
-            u = .11+i/34*3.64 + rng.uniform(-.045,.045)
+        for i in range(27):
+            u = .47+i/27*3.21 + rng.uniform(-.045,.045)
             x,y,z = strand(u,depth,1 if i%2 else -1)
-            self.twinkles.append((u,x+rng.uniform(-.055,.055),y+rng.uniform(-.046,.046),
-                                  rng.uniform(.021,.050),rng.random()*TAU,rng.uniform(2.5,5.6)))
-        for i in range(17):
+            self.twinkles.append((u,x+rng.uniform(-.064,.064),y+rng.uniform(-.055,.055),
+                                  rng.uniform(.015,.035),rng.random()*TAU,rng.uniform(2.5,5.6)))
+        for i in range(21):
             f = rng.uniform(.06,.76)
             self.twinkles.append((.5+f*3.5,rng.uniform(-.40,.40)*(1-f),-HEIGHT*f,
                                   rng.uniform(.014,.032),rng.random()*TAU,rng.uniform(2.7,6.3)))
@@ -155,17 +171,18 @@ class Tree:
             return field
         glows = np.zeros_like(field)
         for side,u,x,y,length,front in self.lines:
-            # Both tips stay bright as they pass behind one another. Once
-            # painted, the far arcs become softer, keeping crossings readable.
+            # The front half of each turn stays. The other pen only carries
+            # a short tail, which vanishes completely after passing the crown.
             age = head-u
             trail = ease(age/.028)
-            flux = (1.58+2.1*front)*(.91+.14*np.sin(4.7*u-3.5*t+side*.65))
-            tip = (4.6-2*front)*np.exp(-np.maximum(age,0)*8.6)*(1-star)
+            flux = 3.15*front*(.91+.12*np.sin(4.7*u-3.5*t+side*.65))
+            flux *= (.60+.40*ease((u-.05)/.82))*ease(u/.115)
+            tip = (4.6-2.4*front)*(1-ease(age/.18))*(1-star)
             deposit(field,x,y,length*trail*(flux+tip))
             if head < 4:
                 hx,hy,_ = strand(head,self.depth,side)
-                glint(glows,hx,hy,.043,1.6*min(1,head*13)*(1-star))
-        energy = blur(field,.0041)*1.24 + blur(field,.014)*.99
+                glint(glows,hx,hy,.032,1.35*min(1,head*13)*(1-star))
+        energy = blur(field,.0037)*1.18 + blur(field,.012)*.80
         field.fill(0)
         u,x,y,flux,phase,omega = self.dust
         reveal = ease((head-u)/.44)
@@ -174,16 +191,16 @@ class Tree:
         drift = .0025+.006*(1-u*.25)
         deposit(field,x+drift*np.cos(wind),y+.72*drift*np.sin(wind),
                 flux*shimmer*reveal*(1+.22*flash))
-        energy += field*.83 + blur(field,.0029)*.60 + blur(field,.014)*.65
+        energy += field*.67 + blur(field,.0032)*.67 + blur(field,.017)*.89
         for u,x,y,r,a,w in self.twinkles:
             if head>u:
                 pulse = (.5+.5*math.sin(a+t*w))**3
                 glint(glows,x,y,r*(.68+.38*pulse),(.27+1.35*pulse)*min(1,(head-u)*3))
         pulse = .5+.5*math.sin(5.3*t+.5)
-        glint(glows,0,-APEX,(.091+.022*pulse+.032*flash)*(.38+.62*star),
-              star*(1.12+.39*pulse+1.22*flash),True)
-        energy += glows+blur(glows,.016)*.87
-        return fade*(energy + blur(energy,.036)*.57 + blur(energy,.072)*.31)
+        glint(glows,0,-APEX,(.082+.015*pulse+.024*flash)*(.38+.62*star),
+              star*(1.01+.36*pulse+.94*flash),True)
+        energy += glows+blur(glows,.014)*.73
+        return fade*(energy + blur(energy,.036)*.48 + blur(energy,.072)*.23)
 
 
 def layout(size, target):
