@@ -94,12 +94,24 @@ def _auto(image, edges):
     a = np.arange(16, dtype=np.float32) * (np.pi/8)
     fill = _sample(colour, x + .30*w*np.cos(a), y + .30*h*np.sin(a)).mean(axis=1)
     # Reject fragments of a textured surface, or the foot of a glass.
-    above = _sample(np.hypot(gx, gy), x + .55*w*np.cos(a),
+    strength = np.hypot(gx, gy)
+    above = _sample(strength, x + .55*w*np.cos(a),
                     y - .48*h - .17*w + .13*w*np.sin(a), outside=.55).mean(axis=1)
-    score = rim * np.repeat(sides[keep], len(ratios)) * (.5 + fill) / (1 + 1.5*above)
-    # Break near ties in favour of a larger, better resolved opening.
-    score *= (boxes[:, 2]*boxes[:, 3])**.08
-    score[(rim <= .40) | (above >= .46) | (y[:, 0] < .08*image.height)] = 0
+    # A single strong edge (a keyboard, for example) cannot stand in for a
+    # complete rim. Limit the weight of the walls and score the entire opening.
+    walls = np.repeat(sides[keep], len(ratios))
+    score = rim**1.45 * np.minimum(walls,.72)**.72 * (.56+fill) / (1+1.3*above)
+    score *= (boxes[:, 2]*boxes[:, 3])**.105
+    score[(rim <= .40) | (above >= .53) | (y[:, 0] < .06*image.height)] = 0
+    # A lid can have a perfect ellipse but its "walls" are textured tabletop.
+    # Use a soft preference so printed mugs and transparent cups still qualify.
+    possible = (score.reshape(-1, len(ratios)).max(axis=1) > 0)
+    if not possible.any():
+        return None
+    u, v, d = pairs[keep][possible].T[:, :, None, None]
+    texture = _sample(strength, u + d*np.linspace(-.26, .26, 9),
+                      v + d*np.linspace(.48, .90, 8)[:, None], outside=.45).mean(axis=(1, 2))
+    score.reshape(-1, len(ratios))[possible] *= np.exp(-2.35*np.clip(texture, .16, .50))[:, None]
     best = score.argmax()
     return boxes[best] if score[best] > 0 else None
 
@@ -152,6 +164,72 @@ def _snap(edges, box):
     return pool[score.argmax()]
 
 
+def _cup_choice(edges, detected, hint):
+    """Use an optional hint to select a real second cup, never as the origin."""
+    primary = _snap(edges, detected) if detected is not None else None
+    if hint is None or hint[2] < 3 or hint[3] < 1:
+        return primary, 'cup-auto'
+    if primary is not None:
+        # A rough cue anywhere on the same opening gives no better evidence
+        # than the full ellipse fitted to the current photo.
+        displacement = np.linalg.norm((primary[:2]-hint[:2])/max(primary[2],hint[2]))
+        if displacement < .55:
+            return primary, 'cup-auto'
+    local = _align(edges,hint)
+    walls = _sides(edges[0],*(np.array([[[v]]]) for v in local[:3]))[0]
+    fit = _rim(edges,local[None])[0]
+    if fit >= .51 and walls >= .39:
+        return local,'cup-selected'
+    return primary,'cup-auto'
+
+
+def _mask_anchor(mask, size):
+    """Measure the top of the selected subject from a full-canvas silhouette."""
+    if mask is None:
+        return None
+    w,h = size
+    # Some platforms export a smaller full-frame cutout. A crop has no
+    # trustworthy mapping to the source photo without its original offset.
+    if abs(mask.width*h - mask.height*w) > max(w, h):
+        return None
+    alpha = None
+    if 'A' in mask.getbands() or 'transparency' in mask.info:
+        alpha = mask.convert('RGBA').getchannel('A')
+        if alpha.getextrema() == (255, 255):
+            mask, alpha = mask.convert('RGB'), None
+    if alpha is None and mask.mode in ('1','L','I','I;16'):
+        alpha = mask.convert('L')
+    elif alpha is None and mask.mode in ('P', 'RGB'):
+        rgb = np.asarray(mask.convert('RGB'))
+        if np.ptp(rgb, axis=2).max() > 2:
+            return None
+        alpha = mask.convert('L')
+    if alpha is None:
+        return None
+    alpha = alpha.copy()
+    alpha.thumbnail((512,512),Image.Resampling.BOX)
+    a = np.asarray(alpha.filter(ImageFilter.MedianFilter(3))) >= 128
+    if not .001 < a.mean() < .98:
+        return None
+    th,tw = a.shape
+    # A few stray pixels or a detached hair should not move the whole tree.
+    counts = a.sum(axis=1)
+    rows = np.flatnonzero(counts >= max(2,.07*counts.max()))
+    if not len(rows):
+        return None
+    spans = np.split(rows,np.flatnonzero(np.diff(rows)>max(2,.02*th))+1)
+    body = max(spans,key=lambda r:counts[r].sum())
+    top = body[0]
+    band = a[top:top+max(3,round(len(body)*.24))]
+    cols = np.flatnonzero(band.sum(axis=0) >= .10*len(band))
+    if len(cols)<2:
+        return None
+    support = np.split(cols,np.flatnonzero(np.diff(cols)>max(2,.06*tw))+1)
+    main = max(support,key=lambda c:band[:,c].sum())
+    return ((main[0]+main[-1]+1)*w/(2*tw), top*h/th,
+            (main[-1]-main[0]+1)*w/tw,0.,'subject-mask')
+
+
 def _subject(image):
     """Estimate the upper edge of a prominent object against its surroundings."""
     rgb = np.asarray(image.filter(ImageFilter.GaussianBlur(2)), dtype=np.float32)
@@ -174,12 +252,17 @@ def _subject(image):
             band = max(groups, key=len)
             if len(band) > .08*w:
                 return (band[0]+band[-1]+1)/2, y, band[-1]-band[0]+1, 0
-    return w/2, h/2, .3*min(w, h), 0
+    return None
 
 
-def locate(image, cup=None, top=None):
+def locate(image, cup=None, top=None, mask=None):
     """Accept normalized hints and return (cx, cy, width, height, source) in pixels."""
     w, h = image.size
+    if mask is not None:
+        anchor = _mask_anchor(mask, image.size)
+        if anchor is None:
+            raise ValueError('Invalid full-frame subject mask. Use --top from the current photo.')
+        return anchor
     if top is not None:
         x, y, width = map(float, top)
         return x*w, y*h, width*w, 0., "top"
@@ -187,14 +270,13 @@ def locate(image, cup=None, top=None):
     thumb.thumbnail((512, 512), Image.Resampling.LANCZOS)
     tw, th = thumb.size
     edges = _edges(thumb) if min(tw, th) >= 8 else None
-    if cup is not None:
-        box = np.asarray(cup) * [tw, th, tw, th]
-        source = "cup-hint"
-    else:
-        box = _auto(thumb, edges) if edges else None
-        source = "cup-auto"
+    box = None
+    if edges:
+        hint = np.asarray(cup)*[tw,th,tw,th] if cup is not None else None
+        # Every call searches the whole photo, even if a host replays stale values.
+        box,source = _cup_choice(edges,_auto(thumb,edges),hint)
     if box is None:
         box, source = _subject(thumb), "subject"
-    elif edges and box[2] >= 3 and box[3] >= 1:
-        box = _snap(edges, box)
+    if box is None:
+        raise ValueError('No reliable subject. Locate the current subject with --mask or --top.')
     return (*map(float, np.asarray(box)*[w/tw, h/th, w/tw, h/th]), source)

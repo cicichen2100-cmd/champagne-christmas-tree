@@ -212,10 +212,13 @@ def layout(size, target):
     else:
         depth = .105
         diameter = width*.83
-        cy -= min(.055*diameter,.015*h)
     # Keep the tree on its anchor, trimming the tree size instead of the image.
-    diameter = min(diameter,.65*w,.52*h,cy/1.335,min(cx,w-cx)/.60)
-    diameter = max(1.,diameter)
+    clearance = 1.335 if height>0 else 1.39
+    diameter = min(diameter,.65*w,.52*h,cy/clearance,min(cx,w-cx)/.60)
+    if diameter < .025*min(w,h):
+        raise ValueError('Not enough room above the subject for a visible tree.')
+    if height<=0:
+        cy -= min(.055*diameter,.015*h)
     return cx,cy,diameter,depth
 
 
@@ -263,10 +266,18 @@ def run(args):
     with Image.open(args.photo) as im:
         photo = ImageOps.exif_transpose(im).convert('RGB')
     w,h = photo.size
+    mask = None
+    if args.mask:
+        with Image.open(args.mask) as layer:
+            mask = ImageOps.exif_transpose(layer).copy()
+    # Locate on the current, upright input. Map all four measurements together
+    # when resizing for the encoder, including any rounding to even dimensions.
+    x,y,width,height,source = locate(photo,cup=args.cup,top=args.top,mask=mask)
     factor = min(1080/min(w,h),1920/max(w,h))
     output_size = tuple(2*max(1,round(side*factor/2)) for side in photo.size)
+    sx,sy = output_size[0]/w,output_size[1]/h
+    target = (x*sx,y*sy,width*sx,height*sy,source)
     photo = photo.resize(output_size,Image.Resampling.LANCZOS)
-    target = locate(photo,cup=args.cup,top=args.top)
     cx,cy,d,depth = layout(photo.size,target)
     folder = args.out.resolve()
     work = folder/'work'
@@ -298,8 +309,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('photo',type=Path)
     hint = parser.add_mutually_exclusive_group()
-    hint.add_argument('--cup',type=lambda s:numbers(s,4),help='rim center x,y,width,height in 0..1')
-    hint.add_argument('--top',type=lambda s:numbers(s,3),help='object top center x,y,width in 0..1')
+    hint.add_argument('--cup',type=lambda s:numbers(s,4),help='optional cue to choose a particular cup in a group')
+    hint.add_argument('--mask',type=Path,help='full-size alpha cutout or white-on-black mask of a non-cup subject')
+    hint.add_argument('--top',type=lambda s:numbers(s,3),help='non-cup subject top center x,y,width in 0..1')
     parser.add_argument('--seed',type=int,default=24)
     parser.add_argument('--out',type=Path,required=True)
     args = parser.parse_args()
