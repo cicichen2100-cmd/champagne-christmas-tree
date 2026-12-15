@@ -1,4 +1,4 @@
-"""Render a champagne-gold spiral of light on a single, upright photograph."""
+"""Interweave two champagne-gold trails over one upright photograph."""
 from __future__ import annotations
 
 import argparse
@@ -12,7 +12,9 @@ import sys
 import numpy as np
 from PIL import Image, ImageFilter, ImageOps
 
-FPS, FRAMES = 30, 180
+FPS, FRAMES = 30, 360
+SECOND_GROWTH = 7.80
+RISE_START, RISE_END = .19, 3.54
 S = 310                     # internal samples per tree diameter
 SIZE = (int(1.64*S),int(1.82*S))
 CX, CY = SIZE[0]//2, round(1.445*S)
@@ -26,15 +28,33 @@ def ease(x):
     return t*t*(3-2*t)
 
 
-def helix(u, depth):
-    """A tapered coil, projected onto the ellipse of the opening."""
-    f = u*.25
-    r = (1-f)**.93
-    a = TAU*u
-    z = np.cos(a)
-    x = .499*r*np.sin(a)
-    y = -HEIGHT*(1-(1-f)**1.23) + depth*(.49*z+.13)*r**2 - .054*x
+def strand(u, depth, side):
+    """Split along the near lip, then weave around opposite sides of a cone.
+
+    Every half turn swaps both the direction and the foreground strand. The
+    foreshortening of the cup determines the separation between the two tips.
+    """
+    lead = np.minimum(u,.5)*math.pi
+    g = np.maximum(0.,u-.5)
+    taper = np.maximum(0.,1-g/3.5)
+    angle = math.pi*g
+    radius = .502*taper**.91
+    x = side*radius*np.cos(angle)*np.sin(lead) - .108*np.cos(lead)**2
+    z = np.cos(lead)-side*np.sin(angle)
+    y = (-HEIGHT*(1-taper**1.18) + depth*.12*taper - .048*x
+         + depth*(.49*np.cos(lead)+.25*side*np.sin(angle)*taper**.60)
+         - .011*taper*np.sin(2*angle))
     return x,y,z
+
+
+def timeline(t):
+    clock = t if t < SECOND_GROWTH else t-SECOND_GROWTH
+    run = min(1.,max(0.,(clock-RISE_START)/(RISE_END-RISE_START)))
+    head = 4*run*(.87+.13*run)
+    star = float(ease((clock-RISE_END+.31)/.46))
+    flash = math.exp(-((clock-RISE_END-.27)/.19)**2)
+    fade = 1-float(ease((clock-SECOND_GROWTH+.20)/.20))
+    return head,star,flash,fade
 
 
 def blur(field, sigma):
@@ -82,17 +102,19 @@ class Tree:
         self.depth = depth
         # Sample the projected curve densely. Integrating by arc length avoids
         # overexposing the tight turns near the top.
-        u = np.linspace(-.052,3.99,4900)
-        x,y,z = helix(u,depth)
-        length = S*np.hypot(np.gradient(x),np.gradient(y))
-        front = ease((z+.58)/1.25)
-        self.line = (u,x,y,length*(.12+front**.85*3.85))
+        self.lines = []
+        for side in (-1,1):
+            u = np.linspace(0,4,3200)
+            x,y,z = strand(u,depth,side)
+            length = S*np.hypot(np.gradient(x),np.gradient(y))
+            front = ease((z+.8)/1.57)
+            self.lines.append((side,u,x,y,length,front))
 
         # Separate dust clinging to the ribbon from suspended flecks in the cone.
         n = 20000
-        u = rng.uniform(-.055,3.98,n)
-        x,y,z = helix(u,depth)
-        width = (.012+.032*(1-z)*.5)*(1-.54*u/4)
+        u = rng.uniform(0,4,n)
+        x,y,z = strand(u,depth,rng.choice([-1,1],n))
+        width = (.010+.031*(1-z)*.5)*(1-.54*u/4)
         x += rng.normal(size=n)*width
         y += rng.normal(size=n)*width*1.18
         brightness = rng.lognormal(-.50,.91,n)*(.40+.29*(1-z))
@@ -111,55 +133,57 @@ class Tree:
         x = np.r_[x,rng.choice([-1,1],m)*(.56*(1-h)+rng.normal(0,.04,m))]
         y = np.r_[y,-h*HEIGHT+rng.normal(0,.038,m)]
         brightness = np.r_[brightness,rng.lognormal(-.52,1.2,m)]
-        u = np.r_[u,f*4,h*4]
+        u = np.r_[u,.5+f*3.5,.5+h*3.5]
         phase = rng.uniform(0,TAU,len(u))
         w = rng.uniform(1.1,4.2,len(u))
         self.dust = (u,x,y,brightness,phase,w)
         self.twinkles = []
         for i in range(34):
-            u = i/34*3.63 + rng.uniform(-.06,.06)
-            x,y,z = helix(u,depth)
+            u = .11+i/34*3.64 + rng.uniform(-.045,.045)
+            x,y,z = strand(u,depth,1 if i%2 else -1)
             self.twinkles.append((u,x+rng.uniform(-.055,.055),y+rng.uniform(-.046,.046),
                                   rng.uniform(.021,.050),rng.random()*TAU,rng.uniform(2.5,5.6)))
         for i in range(17):
             f = rng.uniform(.06,.76)
-            self.twinkles.append((f*4,rng.uniform(-.40,.40)*(1-f),-HEIGHT*f,
+            self.twinkles.append((.5+f*3.5,rng.uniform(-.40,.40)*(1-f),-HEIGHT*f,
                                   rng.uniform(.014,.032),rng.random()*TAU,rng.uniform(2.7,6.3)))
 
     def light(self,t):
-        # The leading firefly climbs the cone, slowing as the crown is drawn.
-        head = 4.23*(1-(1-min(1.,max(0.,(t-.045)/3.48)))**1.16)-.052
-        star = float(ease((t-3.03)/.40))
-        flash = math.exp(-((t-3.47)/.19)**2)
+        head,star,flash,fade = timeline(t)
         field = np.zeros(SIZE[::-1],np.float32)
-        u,x,y,flux = self.line
-        trace = ease((head-u)/.052)*(.9+.13*np.sin(4.7*u-3.5*t))
-        deposit(field,x,y,flux*trace)
-        energy = blur(field,.0044)*1.27 + blur(field,.014)*1.10
+        if head <= 0 or fade <= 0:
+            return field
+        glows = np.zeros_like(field)
+        for side,u,x,y,length,front in self.lines:
+            # Both tips stay bright as they pass behind one another. Once
+            # painted, the far arcs become softer, keeping crossings readable.
+            age = head-u
+            trail = ease(age/.028)
+            flux = (1.58+2.1*front)*(.91+.14*np.sin(4.7*u-3.5*t+side*.65))
+            tip = (4.6-2*front)*np.exp(-np.maximum(age,0)*8.6)*(1-star)
+            deposit(field,x,y,length*trail*(flux+tip))
+            if head < 4:
+                hx,hy,_ = strand(head,self.depth,side)
+                glint(glows,hx,hy,.043,1.6*min(1,head*13)*(1-star))
+        energy = blur(field,.0041)*1.24 + blur(field,.014)*.99
         field.fill(0)
         u,x,y,flux,phase,omega = self.dust
-        reveal = ease((head-u+.021)/.41)
+        reveal = ease((head-u)/.44)
         wind = phase+omega*t
         shimmer = .21+.79*(.5+.5*np.sin(phase+2.15*omega*t))**3
         drift = .0025+.006*(1-u*.25)
         deposit(field,x+drift*np.cos(wind),y+.72*drift*np.sin(wind),
                 flux*shimmer*reveal*(1+.22*flash))
         energy += field*.83 + blur(field,.0029)*.60 + blur(field,.014)*.65
-        glows = np.zeros_like(field)
         for u,x,y,r,a,w in self.twinkles:
             if head>u:
                 pulse = (.5+.5*math.sin(a+t*w))**3
                 glint(glows,x,y,r*(.68+.38*pulse),(.27+1.35*pulse)*min(1,(head-u)*3))
-        if -.052 < head < 4:
-            x,y,_ = helix(head,self.depth)
-            glint(glows,x,y,.041,1.16*min(1,(head+.052)*10))
-            x,y,_ = helix(max(head-.45,-.052),self.depth)
-            glint(glows,x,y,.025,.65*min(1,(head+.052)*3))
         pulse = .5+.5*math.sin(5.3*t+.5)
         glint(glows,0,-APEX,(.091+.022*pulse+.032*flash)*(.38+.62*star),
               star*(1.12+.39*pulse+1.22*flash),True)
         energy += glows+blur(glows,.016)*.87
-        return energy + blur(energy,.036)*.57 + blur(energy,.072)*.31
+        return fade*(energy + blur(energy,.036)*.57 + blur(energy,.072)*.31)
 
 
 def layout(size, target):
@@ -250,7 +274,7 @@ def run(args):
     temp.replace(path)
     return dict(status='success',path=str(path),preview=str(preview),size=[w,h],
                 source=target[4],center=[round(cx/w,4),round(cy/h,4)],
-                tree_width=round(d/w,4),fps=FPS,seconds=FRAMES/FPS)
+                tree_width=round(d/w,4),fps=FPS,frames=FRAMES,seconds=FRAMES/FPS)
 
 
 def main():
